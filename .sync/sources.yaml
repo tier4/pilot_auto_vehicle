@@ -33,7 +33,7 @@ sources:
     ref: main
     # Flat name kept: awf-latest/universe cannot coexist with the existing
     # awf-latest branch, and deleting it is refused by the organisation rulesets.
-    mirror_branch: awf-latest
+    mirror_branch: awf-universe-latest
     paths:
       - path: vehicle/
       - path: .github/
@@ -54,7 +54,7 @@ sources:
         replacement: autowarefoundation/autoware_core#\1
 
 combined:
-  awf-combined-latest:
+  awf-latest:
     # Pending member commits are appended onto the published tip, ordered by
     # committer date among themselves. Ties break on member order then original
     # commit id. The result is a deterministic function of (published tip,
