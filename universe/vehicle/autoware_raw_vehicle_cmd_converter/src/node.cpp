@@ -60,16 +60,6 @@ RawVehicleCommandConverterNode::RawVehicleCommandConverterNode(
       const double b = declare_parameter<double>("vgr_coef_b");
       const double c = declare_parameter<double>("vgr_coef_c");
       vgr_.setCoefficients(a, b, c);
-    } else if (convert_steer_cmd_method_.value() == "vgr_with_understeer_compensation") {
-      const double a = declare_parameter<double>("vgr_coef_a");
-      const double b = declare_parameter<double>("vgr_coef_b");
-      const double c = declare_parameter<double>("vgr_coef_c");
-      const double k_us = declare_parameter<double>("understeer_gradient");
-      vgr_with_us_.setCoefficients(a, b, c);
-      vgr_with_us_.setUndersteerParams(k_us, vehicle_info_.wheel_base_m);
-    } else if (convert_steer_cmd_method_.value() == "understeer_compensation") {
-      const double k_us = declare_parameter<double>("understeer_gradient");
-      understeer_comp_.setUndersteerParams(k_us, vehicle_info_.wheel_base_m);
     } else if (convert_steer_cmd_method_.value() == "steer_map") {
       const auto csv_path_steer_map = declare_parameter<std::string>("csv_path_steer_map");
       if (!steer_map_.readSteerMapFromCSV(csv_path_steer_map, true)) {
@@ -98,11 +88,27 @@ RawVehicleCommandConverterNode::RawVehicleCommandConverterNode(
       throw std::invalid_argument("Invalid steer conversion method.");
     }
   }
+  const bool use_vgr = convert_steer_cmd_method_ == "vgr";
+  const bool use_steer_map = convert_steer_cmd_method_ == "steer_map";
+
+  // Understeer compensation is a stage of its own, applied before the conversion method above.
+  const double understeer_gradient = declare_parameter<double>("understeer_gradient", 0.0);
+  use_understeer_compensation_ = understeer_gradient != 0.0;
+  understeer_comp_.setUndersteerParams(understeer_gradient, vehicle_info_.wheel_base_m);
+  if (use_understeer_compensation_ && use_steer_map) {
+    throw std::invalid_argument("Understeer compensation is not supported with steer_map.");
+  }
 
   // NOTE: The steering status can be published from the vehicle side or
   // converted in this node.
   convert_actuation_to_steering_status_ =
     declare_parameter<bool>("convert_actuation_to_steering_status", false);
+  if (convert_actuation_to_steering_status_ && use_steer_map) {
+    throw std::invalid_argument(
+      "Steer map conversion is not supported for actuation status. Please "
+      "use vgr conversion method or set convert_actuation_to_steering to "
+      "false.");
+  }
   if (convert_actuation_to_steering_status_) {
     pub_steering_status_ = create_publisher<Steering>("~/output/steering_status", 1);
   } else {
@@ -114,9 +120,6 @@ RawVehicleCommandConverterNode::RawVehicleCommandConverterNode(
 
   // NOTE: some vehicles do not publish actuation status. To handle this,
   // subscribe only when the option is specified.
-  const bool use_vgr = convert_steer_cmd_method_.has_value() &&
-                       (convert_steer_cmd_method_.value() == "vgr" ||
-                        convert_steer_cmd_method_.value() == "vgr_with_understeer_compensation");
   need_to_subscribe_actuation_status_ = convert_actuation_to_steering_status_ || use_vgr;
   if (need_to_subscribe_actuation_status_) {
     sub_actuation_status_ = create_subscription<ActuationStatusStamped>(
@@ -202,25 +205,25 @@ void RawVehicleCommandConverterNode::publishActuationCmd()
     // if conversion is disabled use negative acceleration as brake cmd
     desired_brake_cmd = -acc;
   }
+  // 1st stage: equivalent tire angle (kinematic bicycle model) -> physical tire angle
+  double physical_steer = steer;
+  if (use_understeer_compensation_) {
+    const double max_steer_tire_angle = vehicle_info_.max_steer_angle_rad;
+    physical_steer = std::clamp(
+      steer * understeer_comp_.calculateUndersteerRatio(vel), -max_steer_tire_angle,
+      max_steer_tire_angle);
+  }
+  // 2nd stage: physical tire angle -> actuation
   if (!convert_steer_cmd_method_.has_value()) {
     // if conversion is disabled use steering angle as steer cmd
-    desired_steer_cmd = steer;
+    desired_steer_cmd = physical_steer;
   } else if (convert_steer_cmd_method_.value() == "vgr") {
     // NOTE: When using variable gear ratio,
     // the actuation cmd is the steering wheel angle,
     // and the actuation_status is also the steering wheel angle.
     const double current_steer_wheel = actuation_status_ptr_->status.steer_status;
     const double adaptive_gear_ratio = vgr_.calculateVariableGearRatio(vel, current_steer_wheel);
-    desired_steer_cmd = steer * adaptive_gear_ratio;
-  } else if (convert_steer_cmd_method_.value() == "vgr_with_understeer_compensation") {
-    const double current_steer_wheel = actuation_status_ptr_->status.steer_status;
-    const double adaptive_gear_ratio =
-      vgr_with_us_.calculateVariableGearRatio(vel, current_steer_wheel);
-    desired_steer_cmd = steer * adaptive_gear_ratio;
-  } else if (convert_steer_cmd_method_.value() == "understeer_compensation") {
-    desired_steer_cmd = steer * understeer_comp_.calculateUndersteerRatio(vel);
-    const double max_steer_tire_angle = vehicle_info_.max_steer_angle_rad;
-    desired_steer_cmd = std::clamp(desired_steer_cmd, -max_steer_tire_angle, max_steer_tire_angle);
+    desired_steer_cmd = physical_steer * adaptive_gear_ratio;
   } else if (convert_steer_cmd_method_.value() == "steer_map") {
     desired_steer_cmd = calculateSteerFromMap(vel, steer, steer_rate);
   }
@@ -327,41 +330,28 @@ void RawVehicleCommandConverterNode::onActuationStatus(
 {
   actuation_status_ptr_ = msg;
 
-  if (!convert_actuation_to_steering_status_ || !convert_steer_cmd_method_.has_value()) {
+  if (!convert_actuation_to_steering_status_) {
     return;
   }
 
   // calculate steering status from actuation status
   current_odometry_ = sub_odometry_.take_data();
-  if (current_odometry_) {
-    if (convert_steer_cmd_method_.value() == "vgr") {
-      current_steer_ptr_ = std::make_unique<double>(vgr_.calculateSteeringTireState(
-        current_odometry_->twist.twist.linear.x, actuation_status_ptr_->status.steer_status));
-      Steering steering_msg{};
-      steering_msg.stamp = this->now();
-      steering_msg.steering_tire_angle = *current_steer_ptr_;
-      pub_steering_status_->publish(steering_msg);
-    } else if (convert_steer_cmd_method_.value() == "vgr_with_understeer_compensation") {
-      current_steer_ptr_ = std::make_unique<double>(vgr_with_us_.calculateSteeringTireState(
-        current_odometry_->twist.twist.linear.x, actuation_status_ptr_->status.steer_status));
-      Steering steering_msg{};
-      steering_msg.stamp = this->now();
-      steering_msg.steering_tire_angle = *current_steer_ptr_;
-      pub_steering_status_->publish(steering_msg);
-    } else if (convert_steer_cmd_method_.value() == "understeer_compensation") {
-      current_steer_ptr_ = std::make_unique<double>(understeer_comp_.calculateSteeringTireState(
-        current_odometry_->twist.twist.linear.x, actuation_status_ptr_->status.steer_status));
-      Steering steering_msg{};
-      steering_msg.stamp = this->now();
-      steering_msg.steering_tire_angle = *current_steer_ptr_;
-      pub_steering_status_->publish(steering_msg);
-    } else if (convert_steer_cmd_method_.value() == "steer_map") {
-      throw std::domain_error(
-        "Steer map conversion is not supported for actuation status. Please "
-        "use vgr conversion method or set convert_actuation_to_steering to "
-        "false.");
-    }
+  if (!current_odometry_) {
+    return;
   }
+  const double vel = current_odometry_->twist.twist.linear.x;
+  // inverse of the 2nd stage: actuation -> physical tire angle
+  double physical_steer = msg->status.steer_status;
+  if (convert_steer_cmd_method_ == "vgr") {
+    physical_steer = vgr_.calculateSteeringTireState(vel, physical_steer);
+  }
+  // inverse of the 1st stage: physical tire angle -> equivalent tire angle
+  current_steer_ptr_ =
+    std::make_unique<double>(understeer_comp_.calculateSteeringTireState(vel, physical_steer));
+  Steering steering_msg{};
+  steering_msg.stamp = this->now();
+  steering_msg.steering_tire_angle = *current_steer_ptr_;
+  pub_steering_status_->publish(steering_msg);
 }
 }  // namespace autoware::raw_vehicle_cmd_converter
 
