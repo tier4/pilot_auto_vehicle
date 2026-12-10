@@ -11,7 +11,6 @@ ament_auto_add_library(actuation_map_converter SHARED
   src/csv_loader.cpp
   src/pid.cpp
   src/vgr.cpp
-  src/vgr_with_understeer_compensation.cpp
   src/understeer_compensation.cpp
 )
 

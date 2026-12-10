@@ -22,7 +22,6 @@
 #include "autoware_raw_vehicle_cmd_converter/understeer_compensation.hpp"
 #include "autoware_raw_vehicle_cmd_converter/vehicle_adaptor/vehicle_adaptor.hpp"
 #include "autoware_raw_vehicle_cmd_converter/vgr.hpp"
-#include "autoware_raw_vehicle_cmd_converter/vgr_with_understeer_compensation.hpp"
 #include "autoware_utils/ros/logger_level_configure.hpp"
 #include "autoware_utils/ros/polling_subscriber.hpp"
 #include "autoware_vehicle_info_utils/vehicle_info_utils.hpp"
@@ -117,7 +116,6 @@ public:
   BrakeMap brake_map_;
   SteerMap steer_map_;
   VGR vgr_;
-  VGRWithUndersteerCompensation vgr_with_us_;
   UndersteerCompensation understeer_comp_;
   VehicleAdaptor vehicle_adaptor_;
   autoware::vehicle_info_utils::VehicleInfo vehicle_info_;
@@ -135,6 +133,7 @@ public:
   bool convert_accel_cmd_;                                             //!< @brief use accel or not
   bool convert_brake_cmd_;                                             //!< @brief use brake or not
   std::optional<std::string> convert_steer_cmd_method_{std::nullopt};  //!< @brief method to convert
+  bool use_understeer_compensation_{false};
   bool need_to_subscribe_actuation_status_{false};
   bool use_vehicle_adaptor_{false};
   rclcpp::Time prev_time_steer_calculation_{0, 0, RCL_ROS_TIME};

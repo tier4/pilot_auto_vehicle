@@ -57,9 +57,20 @@ $$
 $$
 
 where `K_us` is the understeer gradient (`understeer_gradient` [rad·s²/m]) and `L`
-is the wheelbase. Two methods apply this factor:
+is the wheelbase.
 
-`convert_steer_cmd_method: "understeer_compensation"` applies the understeer factor, leaving the output as a (compensated) tire angle `δ · (1 + K_us · v² / L)`. Use this when the tire-to-wheel gear ratio is handled elsewhere (e.g. by the vehicle firmware). Because the factor depends only on the vehicle speed, this method does **not** require the `actuation_status` topic. Since the factor inflates the tire angle, the output is clamped to `±max_steer_angle` [rad], taken from `vehicle_info` (the vehicle's physical max steer angle). Note that the `max_steer` / `min_steer` parameters only bound the `steer_map` output and do **not** apply to this method.
+The compensation is enabled when `understeer_gradient` is not `0.0`. It is a stage of its own, applied before the conversion selected by `convert_steer_cmd` / `convert_steer_cmd_method`:
+
+| Direction | 1st stage (understeer compensation)                                            | 2nd stage (`convert_steer_cmd_method`)       |
+| --------- | ------------------------------------------------------------------------------ | -------------------------------------------- |
+| command   | equivalent tire angle → physical tire angle (`× (1 + K_us · v² / L)`, clamped) | physical tire angle → `steer_cmd` (none/vgr) |
+| status    | physical tire angle → equivalent tire angle (`÷ (1 + K_us · v² / L)`)          | `steer_status` → physical tire angle         |
+
+- The _equivalent tire angle_ is the tire angle of the kinematic bicycle model, which is what the controller commands (`control_cmd`) and expects back (`steering_status`). The _physical tire angle_ is the actual angle of the tires.
+- The unit of `actuation_cmd.steer_cmd` and `actuation_status.steer_status` is decided by the 2nd stage only (tire angle [rad] without conversion, steering wheel angle with `vgr`), so the vehicle interface does not need to know whether the compensation is enabled.
+- Since the factor inflates the tire angle, the output of the 1st stage is clamped to `±max_steer_angle` [rad], taken from `vehicle_info`. Note that the `max_steer` / `min_steer` parameters only bound the `steer_map` output.
+- Set `convert_actuation_to_steering_status: true` together with the compensation, so that `steering_status` is converted back to the equivalent tire angle by this node. The vehicle interface then reports the measured steering in `actuation_status.steer_status` and must not publish `steering_status` itself. With `understeer_gradient: 0.0` and no 2nd stage, `steer_status` is relayed to `steering_status` as is.
+- The compensation cannot be combined with `steer_map` (the node throws at startup), because `steer_map` has no status conversion.
 
 ### Vehicle Adaptor
 

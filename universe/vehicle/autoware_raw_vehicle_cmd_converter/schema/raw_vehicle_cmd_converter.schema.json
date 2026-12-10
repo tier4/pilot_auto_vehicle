@@ -159,12 +159,7 @@
           "type": "string",
           "description": "method for converting steer command",
           "default": "vgr",
-          "enum": [
-            "vgr",
-            "vgr_with_understeer_compensation",
-            "understeer_compensation",
-            "steer_map"
-          ]
+          "enum": ["vgr", "steer_map"]
         },
         "vgr_coef_a": {
           "type": "number",
@@ -184,7 +179,7 @@
         "understeer_gradient": {
           "type": "number",
           "default": "0.0",
-          "description": "Understeer gradient [rad·s²/m]"
+          "description": "Understeer gradient [rad·s²/m]. The understeer compensation is applied before the steer conversion method when this is not 0.0, regardless of convert_steer_cmd."
         },
         "convert_actuation_to_steering_status": {
           "type": "boolean",

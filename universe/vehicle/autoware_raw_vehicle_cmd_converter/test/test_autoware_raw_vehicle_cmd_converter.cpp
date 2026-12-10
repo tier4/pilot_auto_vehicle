@@ -15,6 +15,7 @@
 #include "ament_index_cpp/get_package_share_directory.hpp"
 #include "autoware_raw_vehicle_cmd_converter/accel_map.hpp"
 #include "autoware_raw_vehicle_cmd_converter/brake_map.hpp"
+#include "autoware_raw_vehicle_cmd_converter/node.hpp"
 #include "autoware_raw_vehicle_cmd_converter/pid.hpp"
 #include "autoware_raw_vehicle_cmd_converter/steer_map.hpp"
 #include "autoware_raw_vehicle_cmd_converter/understeer_compensation.hpp"
@@ -22,6 +23,8 @@
 #include "gtest/gtest.h"
 
 #include <cmath>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 /*
@@ -393,4 +396,105 @@ TEST(UndersteerCompensationTests, ratioFormula)
 
   // compensation is disables at negative velocities
   EXPECT_NEAR(us.calculateUndersteerRatio(-1.0), 1.0, epsilon);
+}
+
+TEST(UndersteerCompensationTests, roundTripWithVGR)
+{
+  // the node composes the two stages: command = tire * R(v) * vgr, status = wheel / vgr / R(v)
+  UndersteerCompensation us;
+  us.setUndersteerParams(0.02, 4.76);
+  VGR vgr;
+  vgr.setCoefficients(15.713, 0.053, 0.042);
+  const double vel = 10.0;
+  const double equivalent_tire = 0.1;
+  const double current_wheel = 1.0;
+  const double epsilon = 1e-9;
+
+  // without vgr the actuation is the physical tire angle
+  const double physical_tire = equivalent_tire * us.calculateUndersteerRatio(vel);
+  EXPECT_NEAR(us.calculateSteeringTireState(vel, physical_tire), equivalent_tire, epsilon);
+
+  // with vgr, once the steering wheel has reached the command, the status maps back
+  const double wheel_cmd = physical_tire * vgr.calculateVariableGearRatio(vel, current_wheel);
+  const double gear_ratio_at_cmd = vgr.calculateVariableGearRatio(vel, wheel_cmd);
+  const double tire_at_cmd = vgr.calculateSteeringTireState(vel, wheel_cmd);
+  EXPECT_NEAR(tire_at_cmd, wheel_cmd / gear_ratio_at_cmd, epsilon);
+  EXPECT_NEAR(
+    us.calculateSteeringTireState(vel, tire_at_cmd),
+    wheel_cmd / gear_ratio_at_cmd / us.calculateUndersteerRatio(vel), epsilon);
+
+  // a zero gradient is a pass-through in both directions
+  us.setUndersteerParams(0.0, 4.76);
+  EXPECT_DOUBLE_EQ(us.calculateUndersteerRatio(vel), 1.0);
+  EXPECT_DOUBLE_EQ(us.calculateSteeringTireState(vel, 0.123), 0.123);
+}
+
+namespace
+{
+rclcpp::NodeOptions make_node_options(
+  const bool convert_steer_cmd, const std::string & method, const double understeer_gradient,
+  const bool convert_actuation_to_steering_status)
+{
+  const auto share =
+    ament_index_cpp::get_package_share_directory("autoware_raw_vehicle_cmd_converter");
+  rclcpp::NodeOptions options;
+  options.append_parameter_override("wheel_radius", 0.5);
+  options.append_parameter_override("wheel_width", 0.3);
+  options.append_parameter_override("wheel_base", 4.76);
+  options.append_parameter_override("wheel_tread", 1.8);
+  options.append_parameter_override("front_overhang", 1.0);
+  options.append_parameter_override("rear_overhang", 1.0);
+  options.append_parameter_override("left_overhang", 0.1);
+  options.append_parameter_override("right_overhang", 0.1);
+  options.append_parameter_override("vehicle_height", 2.5);
+  options.append_parameter_override("max_steer_angle", 0.7);
+  options.append_parameter_override("csv_path_accel_map", share + "/data/default/accel_map.csv");
+  options.append_parameter_override("csv_path_brake_map", share + "/data/default/brake_map.csv");
+  options.append_parameter_override("csv_path_steer_map", share + "/data/default/steer_map.csv");
+  options.append_parameter_override("convert_accel_cmd", true);
+  options.append_parameter_override("convert_brake_cmd", true);
+  options.append_parameter_override("convert_steer_cmd", convert_steer_cmd);
+  options.append_parameter_override("convert_steer_cmd_method", method);
+  options.append_parameter_override("max_throttle", 0.4);
+  options.append_parameter_override("max_brake", 0.8);
+  options.append_parameter_override("max_steer", 10.0);
+  options.append_parameter_override("min_steer", -10.0);
+  options.append_parameter_override("is_debugging", false);
+  options.append_parameter_override("use_steer_ff", true);
+  options.append_parameter_override("use_steer_fb", true);
+  options.append_parameter_override("vgr_coef_a", 15.713);
+  options.append_parameter_override("vgr_coef_b", 0.053);
+  options.append_parameter_override("vgr_coef_c", 0.042);
+  for (const auto & name :
+       {"kp", "ki", "kd", "max", "min", "max_p", "min_p", "max_i", "min_i", "max_d", "min_d",
+        "invalid_integration_decay"}) {
+    options.append_parameter_override(std::string("steer_pid.") + name, 1.0);
+  }
+  options.append_parameter_override("understeer_gradient", understeer_gradient);
+  options.append_parameter_override(
+    "convert_actuation_to_steering_status", convert_actuation_to_steering_status);
+  return options;
+}
+}  // namespace
+
+TEST(NodeTests, steerConversionCombinations)
+{
+  using autoware::raw_vehicle_cmd_converter::RawVehicleCommandConverterNode;
+  rclcpp::init(0, nullptr);
+  // the understeer compensation works without a conversion method and with vgr
+  EXPECT_NO_THROW(RawVehicleCommandConverterNode(make_node_options(false, "vgr", 0.02, true)));
+  EXPECT_NO_THROW(RawVehicleCommandConverterNode(make_node_options(true, "vgr", 0.02, true)));
+  // the methods that used to select the compensation are gone
+  EXPECT_THROW(
+    RawVehicleCommandConverterNode(make_node_options(true, "understeer_compensation", 0.02, true)),
+    std::invalid_argument);
+  // steer_map has no status conversion, so it supports neither of these
+  EXPECT_NO_THROW(RawVehicleCommandConverterNode(make_node_options(true, "steer_map", 0.0, false)));
+  EXPECT_THROW(
+    RawVehicleCommandConverterNode(make_node_options(true, "steer_map", 0.02, false)),
+    std::invalid_argument);
+  EXPECT_THROW(
+    RawVehicleCommandConverterNode(make_node_options(true, "steer_map", 0.0, true)),
+    std::invalid_argument);
+  rclcpp::shutdown();
 }
